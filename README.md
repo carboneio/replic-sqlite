@@ -260,6 +260,9 @@ app.event.on('backup:progress', function (backupType, backupPath, progressPercen
 
 // Apply migrations to the database.
 // Upgrades and downgrades are handled automatically.
+// It must be called once, at startup, before upsert.
+// A second call throws an error: to change the database version,
+// restart the application with the new list of migrations.
 //
 // If a received patch does not match the current database version,
 // it is stored in the pending_patches table and applied later. (TODO)

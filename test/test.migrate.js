@@ -15,6 +15,12 @@ describe('migrate', function () {
     close(db);
   });
 
+  // migrate() can be called only once per instance
+  function restart () {
+    app.exit();
+    app = SQLiteOnSteroid(db);
+  }
+
   describe('upgrade', function () {
     it('should apply new migrations in order', function () {
       const appMigrations = [
@@ -61,6 +67,7 @@ describe('migrate', function () {
       app.migrate(initialMigrations);
 
       // Try to apply the same migrations again
+      restart();
       const result = app.migrate(initialMigrations);
 
       assert.deepStrictEqual(result, {
@@ -125,6 +132,7 @@ describe('migrate', function () {
 
       // Now downgrade to version 1
       const downgradeMigrations = [initialMigrations[0]];
+      restart();
       const result = app.migrate(downgradeMigrations);
 
       assert.deepStrictEqual(result, {
@@ -154,6 +162,7 @@ describe('migrate', function () {
       app.migrate(initialMigrations);
 
       // Now rollback completely
+      restart();
       const result = app.migrate([]);
 
       assert.deepStrictEqual(result, {
@@ -190,6 +199,7 @@ describe('migrate', function () {
 
       // Now downgrade to version 1 (original table structure)
       const downgradeMigrations = [dependentMigrations[0]];
+      restart();
       const result = app.migrate(downgradeMigrations);
 
       assert.deepStrictEqual(result, {
@@ -234,6 +244,21 @@ describe('migrate', function () {
       // Verify no migrations were recorded
       const migrations = db.prepare('SELECT * FROM migrations').all();
       assert.strictEqual(migrations.length, 0);
+      // A failed migration can be fixed and applied again on the same instance
+      assert.deepStrictEqual(app.migrate([appMigrations[0]]), { currentVersion : 1, previousVersion : 0 });
+    });
+
+    it('should throw a clear error if migrate() is called twice on the same instance, without changing the database', function () {
+      const appMigrations = [
+        { up : 'CREATE TABLE test1 (id INTEGER PRIMARY KEY)', down : 'DROP TABLE test1' },
+        { up : 'CREATE TABLE test2 (id INTEGER PRIMARY KEY)', down : 'DROP TABLE test2' }
+      ];
+      app.migrate(appMigrations);
+      assert.throws(() => app.migrate([appMigrations[0]]), /migrate\(\) can be called only once per instance/);
+      assert.throws(() => app.migrate(appMigrations), /migrate\(\) can be called only once per instance/);
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
+      assert.ok(tables.some(t => t.name === 'test2'), 'the downgrade is not executed');
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM migrations').get().nb, 2);
     });
   });
 });
