@@ -21,6 +21,12 @@
 - Fix: the leader waits the replication before the shutdown backup. The backup is still done after a replication timeout, and the error is returned.
 - Fix: the heartbeat keeps running while `exit()` waits the replication, so peers can still detect and request my last patches.
 - Fix: received patches older than the retention period (`maxPatchRetentionMs`) are ignored. They could overwrite a more recent value whose patches were already deleted. They are still considered as received, so they are not requested again.
+- Fix: missing patches of a disconnected peer are requested to the other connected peers, the oldest first, then the next one at each heartbeat.
+- Fix: dead peers, and unknown peers whose patches are received (retransmitted by another peer), are remembered in `lostPeers` (exposed in `status()`) until their last patch is older than the retention period. Their missing patches are requested to the connected peers.
+- Fix: a new peer, for example started from a backup, now recovers the patches of dead peers it has never known. Non-persistent pings contain a digest of `lostPeers` (`dig`, 8 characters, whatever the number of peers). A peer which receives a different digest asks this peer for its lost peers (new message `LOST_PEERS_REQUEST`, at most once every 10 heartbeats). The remote peer sends the first and the last patch of each of its lost peers, then the missing patches between them are requested.
+- At startup, the peers stored in the database (except me) are added to `lostPeers` (about 25 ms for 100,000 patches), so dead peers are still recovered after a restart of all peers.
+- CI: fetch the full git history so that compatibility tests with v0.4.1 are executed.
+- Add compatibility tests with v0.4.1, and scenario tests with several peers in `test/test.scenario.js` (set `REPLIC_SQLITE_LIB` to compare with another version).
 
 
 ## v0.4.1

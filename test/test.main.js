@@ -1010,8 +1010,8 @@ describe('main', function () {
       app._generatePingStatMessage(false);
       const _patchRows = db.prepare('SELECT * FROM pending_patches').all();
       assert.equal(_patchRows.length, 0);
-      assert.deepStrictEqual(messageSentToPeer10, [{ type : 20 /* PEER_STATS */, at : 0, peer : 1, seq : 0, ver : 1, tab : '_', delta : { 2 : [0, 0, 0, 0, 0, 0], 10 : [0, 0, 0, 0, 0, 0] } }]);
-      assert.deepStrictEqual(messageSentToPeer2, [{ type : 20 /* PEER_STATS */ , at : 0, peer : 1, seq : 0, ver : 1, tab : '_', delta : { 2 : [0, 0, 0, 0, 0, 0], 10 : [0, 0, 0, 0, 0, 0] } }]);
+      assert.deepStrictEqual(messageSentToPeer10, [{ type : 20 /* PEER_STATS */, at : 0, peer : 1, seq : 0, ver : 1, tab : '_', delta : { 2 : [0, 0, 0, 0, 0, 0], 10 : [0, 0, 0, 0, 0, 0] }, dig : '2jmj7l5r' }]);
+      assert.deepStrictEqual(messageSentToPeer2, [{ type : 20 /* PEER_STATS */ , at : 0, peer : 1, seq : 0, ver : 1, tab : '_', delta : { 2 : [0, 0, 0, 0, 0, 0], 10 : [0, 0, 0, 0, 0, 0] }, dig : '2jmj7l5r' }]);
 
       // create a persistent ping messgae
       app._generatePingStatMessage(true);
@@ -1193,6 +1193,393 @@ describe('main', function () {
 
   });
 
+  describe('missing patches of disconnected and lost peers', function () {
+    const PATCH = 10;
+    const PING = 20;
+    const MISSING_PATCH = 30;
+    const maxPeerDisconnectionToleranceMs = 10;
+    let db, app, sockets, _now;
+    beforeEach (function () {
+      _now = Date.now();
+      db = connect();
+      app = SQLiteOnSteroid(db, 1, { maxPeerDisconnectionToleranceMs });
+      app.migrate([{ up : _testSchema, down : ''}]);
+      sockets = {};
+    });
+    afterEach (function () {
+      MockDate.reset();
+      app.exit();
+      close(db);
+    });
+
+    function addRemotePeer (peerId) {
+      const _socket = new EventEmitter();
+      _socket.messages = [];
+      _socket.send = (msg) => _socket.messages.push(msg);
+      app.addRemotePeer(peerId, _socket);
+      sockets[peerId] = _socket;
+    }
+    // Patch received directly from its peer, or retransmitted by another peer
+    function receivePatch (peerId, seq, at = hlc.from(_now) + seq) {
+      app._onPatchReceivedFromPeers({ type : PATCH, at, peer : peerId, seq, ver : 1, tab : 'testA', delta : { id : seq, tenantId : peerId, name : `${peerId}-${seq}` } });
+      app._flushReceivedPatches();
+    }
+    function receivePing (fromPeerId, delta) {
+      sockets[fromPeerId].emit('message', { type : PING, at : hlc.from(_now), peer : fromPeerId, seq : 0, ver : 1, delta });
+    }
+    function popMissingPatchRequests (peerId) {
+      const _requests = sockets[peerId].messages.filter(msg => msg.type === MISSING_PATCH);
+      sockets[peerId].messages = [];
+      return _requests;
+    }
+
+    it('should request the missing patches of a disconnected peer to the connected peers, the oldest first, with a rotation', function () {
+      addRemotePeer(5);
+      addRemotePeer(3);
+      addRemotePeer(10);
+      receivePatch(10, 1);
+      receivePatch(10, 3);
+      app.closeRemotePeer(10);
+      const _request = { type : MISSING_PATCH, peer : 10, minSeq : 2, maxSeq : 2, forPeer : 1 };
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), [_request], 'The oldest connected peer (lowest id) first');
+      assert.deepStrictEqual(popMissingPatchRequests(5), []);
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), []);
+      assert.deepStrictEqual(popMissingPatchRequests(5), [_request], 'Then the next one, if the first one does not have it');
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), [_request]);
+      assert.deepStrictEqual(popMissingPatchRequests(5), []);
+      // The missing patch is retransmitted
+      receivePatch(10, 2);
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), []);
+      assert.deepStrictEqual(popMissingPatchRequests(5), []);
+      // A new missing patch: the rotation restarts from the oldest peer
+      receivePatch(10, 5);
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), [{ type : MISSING_PATCH, peer : 10, minSeq : 4, maxSeq : 4, forPeer : 1 }]);
+      assert.deepStrictEqual(popMissingPatchRequests(5), []);
+    });
+
+    it('should remember a dead peer (lost peer), request its missing patches, and not share it in pings', function (done) {
+      addRemotePeer(3);
+      addRemotePeer(10);
+      receivePatch(10, 1);
+      receivePatch(10, 3);
+      app.closeRemotePeer(10);
+      setTimeout(() => {
+        assert.strictEqual(app.status().peerStats[10], undefined, 'The dead peer is cleaned after maxPeerDisconnectionToleranceMs');
+        const _lostPeer = app.status().lostPeers[10];
+        assert.strictEqual(_lostPeer[app.LAST_SEQUENCE_ID], 3);
+        assert.strictEqual(_lostPeer[app.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 1);
+        app._detectAndRequestMissingPatches();
+        assert.deepStrictEqual(popMissingPatchRequests(3), [{ type : MISSING_PATCH, peer : 10, minSeq : 2, maxSeq : 2, forPeer : 1 }]);
+        // The ping contains only the stats of the known peers, as in older versions
+        app._generatePingStatMessage(false);
+        const _ping = sockets[3].messages.find(msg => msg.type === PING);
+        assert.deepStrictEqual(Object.keys(_ping.delta), ['3']);
+        // The missing patch is retransmitted by peer 3
+        receivePatch(10, 2);
+        app._detectAndRequestMissingPatches();
+        assert.deepStrictEqual(popMissingPatchRequests(3), []);
+        assert.strictEqual(app.status().lostPeers[10][app.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 3);
+        done();
+      }, maxPeerDisconnectionToleranceMs * 3);
+    });
+
+    it('should create the stats of an unknown peer when one of its patches is received (retransmitted), and request its missing patches', function () {
+      addRemotePeer(3);
+      addRemotePeer(4);
+      // Peer 10 is unknown: dead before my start. Its first patch was in my backup, peer 3 retransmits its last patch
+      receivePatch(10, 1);
+      receivePatch(10, 5);
+      assert.strictEqual(app.status().peerStats[10], undefined);
+      const _lostPeer = app.status().lostPeers[10];
+      assert.strictEqual(_lostPeer[app.LAST_SEQUENCE_ID], 5);
+      assert.strictEqual(_lostPeer[app.LAST_PATCH_AT_TIMESTAMP], hlc.from(_now) + 5);
+      assert.strictEqual(_lostPeer[app.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 1);
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), [{ type : MISSING_PATCH, peer : 10, minSeq : 2, maxSeq : 4, forPeer : 1 }]);
+      assert.deepStrictEqual(popMissingPatchRequests(4), []);
+      for (let seq = 2; seq <= 4; seq++) {
+        receivePatch(10, seq);
+      }
+      app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(popMissingPatchRequests(3), []);
+      assert.deepStrictEqual(popMissingPatchRequests(4), []);
+      assert.strictEqual(app.status().lostPeers[10][app.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 5);
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM testA WHERE tenantId = 10').get().nb, 5);
+    });
+
+    it('should not learn the unknown peers of the pings (older versions or unexpected delta), and not crash', function () {
+      addRemotePeer(3);
+      const _at = hlc.from(_now);
+      const _deltas = [undefined, null, 'text', 42, [], {}, { 10 : null }, { 10 : 'text' }, { 10 : [] }, { 10 : [_at] }, { 10 : [_at, 5, null, 'text', 0, 0] }, { 10 : { 3 : 5 } }, { 10 : [_at, 5, _at, 5, 0, 0] }];
+      for (const _delta of _deltas) {
+        assert.doesNotThrow(() => receivePing(3, _delta), `delta ${JSON.stringify(_delta)}`);
+      }
+      assert.doesNotThrow(() => receivePing(3, { 1 : [_at, 2, _at, 2, 0, 0], 3 : [_at, 4, _at, 4, 0, 0] }));
+      // A ping of an unknown peer is ignored
+      sockets[3].emit('message', { type : PING, at : _at, peer : 99, seq : 7, ver : 1, delta : {} });
+      assert.deepStrictEqual(app.status().lostPeers, {});
+      assert.strictEqual(app.status().peerStats[99], undefined);
+      assert.strictEqual(app.status().peerStats[3][5 /* MY_GUARANTEED_CONTIGUOUS_SEQUENCE_ID_STORED_IN_REMOTE_PEER */], 2);
+      // The database is not modified by pings
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM testA').get().nb, 0);
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM testA_patches').get().nb, 0);
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM pending_patches').get().nb, 0);
+    });
+
+    it('should forget a lost peer when its last patch is older than the retention, or when it reconnects', function (done) {
+      const _retentionMs = 1000 * 60 * 60 * 25; // default retention
+      addRemotePeer(3);
+      addRemotePeer(10);
+      receivePatch(10, 1, hlc.from(_now));
+      receivePatch(11, 1, hlc.from(_now + 2000));
+      receivePatch(12, 1, hlc.from(_now + 3000));
+      app.closeRemotePeer(10);
+      setTimeout(() => {
+        assert.deepStrictEqual(Object.keys(app.status().lostPeers), ['10', '11', '12'], 'A dead peer and unknown peers');
+        MockDate.set(_now + _retentionMs + 1000);
+        app._deleteOldPatches();
+        assert.deepStrictEqual(Object.keys(app.status().lostPeers), ['11', '12'], 'Patches of peer 10 are older than the retention');
+        addRemotePeer(11);
+        assert.deepStrictEqual(Object.keys(app.status().lostPeers), ['12'], 'Peer 11 is not lost anymore');
+        done();
+      }, maxPeerDisconnectionToleranceMs * 3);
+    });
+  });
+
+  describe('digest of lost peers', function () {
+    const PATCH = 10;
+    const PING = 20;
+    const LOST_PEERS_REQUEST = 40;
+    let _now, apps, dbs;
+    beforeEach (function () {
+      _now = Date.now();
+      apps = [];
+      dbs = [];
+    });
+    afterEach (function () {
+      for (const _app of apps) {
+        _app.exit();
+      }
+      for (const _db of dbs) {
+        close(_db);
+      }
+    });
+
+    function createApp (peerId, db = connect()) {
+      const _app = SQLiteOnSteroid(db, peerId);
+      _app.migrate([{ up : _testSchema, down : ''}]);
+      apps.push(_app);
+      dbs.push(db);
+      return _app;
+    }
+    function createPatch (peerId, seq, at) {
+      return { type : PATCH, at, peer : peerId, seq, ver : 1, tab : 'testA', delta : { id : seq, tenantId : peerId, name : `${peerId}-${seq}` } };
+    }
+    function receivePatches (app, patches) {
+      for (const _patch of patches) {
+        app._onPatchReceivedFromPeers(_patch);
+      }
+      app._flushReceivedPatches();
+    }
+    function addRemotePeer (app, peerId) {
+      const _socket = new EventEmitter();
+      _socket.messages = [];
+      _socket.send = (msg) => _socket.messages.push(msg);
+      app.addRemotePeer(peerId, _socket);
+      return _socket;
+    }
+    function connectApps (appA, appB) {
+      const _socketToB = new EventEmitter(); // used by appA to communicate with appB
+      const _socketToA = new EventEmitter(); // used by appB to communicate with appA
+      _socketToB.send = (msg) => setImmediate(() => _socketToA.emit('message', msg));
+      _socketToA.send = (msg) => setImmediate(() => _socketToB.emit('message', msg));
+      appA.addRemotePeer(appB.myPeerId, _socketToB);
+      appB.addRemotePeer(appA.myPeerId, _socketToA);
+    }
+    async function settle () {
+      for (let i = 0; i < 20; i++) {
+        await new Promise(setImmediate);
+      }
+    }
+    async function heartbeatsUntil (appsToRun, isDone) {
+      let _nbHeartbeats = 0;
+      while (_nbHeartbeats < 50 && isDone() === false) {
+        for (const _app of appsToRun) {
+          _app._heartBeat();
+        }
+        _nbHeartbeats++;
+        await settle();
+      }
+      // next heartbeat: the guaranteed contiguous sequence of the received patches is updated
+      for (const _app of appsToRun) {
+        _app._heartBeat();
+      }
+      return _nbHeartbeats;
+    }
+    function readRows (db) {
+      return db.prepare('SELECT * FROM testA ORDER BY tenantId, id').all();
+    }
+
+    it('should compute the same digest on peers with the same lost peers, whatever the order of the patches and the duplicates', function () {
+      const _app1 = createApp(1);
+      const _app2 = createApp(2);
+      const _emptyDigest = _app1._computeDigest();
+      const _patches = [];
+      for (let seq = 1; seq <= 20; seq++) {
+        _patches.push(createPatch(10, seq, hlc.from(_now) + seq));
+        _patches.push(createPatch(11, seq, hlc.from(_now) + seq));
+      }
+      receivePatches(_app1, _patches);
+      receivePatches(_app2, [..._patches].reverse());
+      receivePatches(_app2, _patches.slice(5, 15)); // duplicates
+      assert.notStrictEqual(_app1._computeDigest(), _app2._computeDigest(), 'peer 2 has not checked the sequence of the patches received out of order yet');
+      _app2._detectAndRequestMissingPatches();
+      const _digest = _app1._computeDigest();
+      assert.notStrictEqual(_digest, _emptyDigest);
+      assert.strictEqual(_app2._computeDigest(), _digest);
+      // The patches of the connected peers do not change the digest
+      addRemotePeer(_app1, 3);
+      receivePatches(_app1, [createPatch(3, 1, hlc.from(_now))]);
+      assert.strictEqual(_app1._computeDigest(), _digest);
+    });
+
+    it('should add the peers stored in the database to the lost peers at startup, and request their missing patches', function () {
+      const _app1 = createApp(1);
+      receivePatches(_app1, [
+        createPatch(10, 1, hlc.from(_now) + 1),
+        createPatch(10, 2, hlc.from(_now) + 2),
+        createPatch(10, 4, hlc.from(_now) + 4), // seq 3 is missing in the database (backup)
+        createPatch(11, 1, hlc.from(_now) + 1)
+      ]);
+      _app1.upsert('testA', { id : 1, tenantId : 1, name : 'mine' });
+      // Restart from the same database (or from a backup)
+      const _app = createApp(1, new Database(dbs[0].serialize()));
+      assert.deepStrictEqual(Object.keys(_app.status().lostPeers), ['10', '11'], 'all peers stored in the database except me');
+      assert.deepStrictEqual(_app.status().lostPeers[10], [hlc.from(_now) + 4, 4, 0, 0, 0, 0]);
+      const _socket3 = addRemotePeer(_app, 3);
+      _app._detectAndRequestMissingPatches();
+      assert.deepStrictEqual(_socket3.messages, [{ type : 30 /* MISSING_PATCH */, peer : 10, minSeq : 3, maxSeq : 3, forPeer : 1 }]);
+      assert.strictEqual(_app.status().lostPeers[11][_app.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 1);
+    });
+
+    it('should request the lost peers only if the remote digest is different, once per interval', function () {
+      const _app = createApp(1);
+      const _socket3 = addRemotePeer(_app, 3);
+      receivePatches(_app, [createPatch(10, 1, hlc.from(_now))]);
+      const _digest = _app._computeDigest();
+      const _popRequests = () => {
+        const _requests = _socket3.messages.filter(msg => msg.type === LOST_PEERS_REQUEST);
+        _socket3.messages = [];
+        return _requests;
+      };
+      const _receivePing = (dig) => _socket3.emit('message', { type : PING, at : 0, peer : 3, seq : 0, ver : 1, delta : {}, dig });
+      _receivePing(_digest);
+      assert.deepStrictEqual(_popRequests(), [], 'same digest');
+      _receivePing('other');
+      assert.deepStrictEqual(_popRequests(), [{ type : LOST_PEERS_REQUEST, peer : 1 }]);
+      _receivePing('other');
+      assert.deepStrictEqual(_popRequests(), [], 'one request per interval');
+      for (let i = 0; i < 9; i++) {
+        _app._heartBeat();
+      }
+      _receivePing('other');
+      assert.deepStrictEqual(_popRequests(), [], 'one request every 10 heartbeats');
+      _app._heartBeat();
+      _receivePing('other');
+      assert.deepStrictEqual(_popRequests(), [{ type : LOST_PEERS_REQUEST, peer : 1 }]);
+    });
+
+    it('should ignore invalid digests (older versions or unexpected data), and not crash', function () {
+      const _app = createApp(1);
+      const _socket3 = addRemotePeer(_app, 3);
+      const _digests = [undefined, null, 42, NaN, {}, [], ['text'], true];
+      for (const _dig of _digests) {
+        assert.doesNotThrow(() => _socket3.emit('message', { type : PING, at : 0, peer : 3, seq : 0, ver : 1, delta : {}, dig : _dig }), `dig ${JSON.stringify(_dig)}`);
+      }
+      assert.deepStrictEqual(_socket3.messages.filter(msg => msg.type === LOST_PEERS_REQUEST), []);
+      // A request from an unknown peer, or with unexpected data
+      assert.doesNotThrow(() => _socket3.emit('message', { type : LOST_PEERS_REQUEST, peer : 99 }));
+      assert.doesNotThrow(() => _socket3.emit('message', { type : LOST_PEERS_REQUEST }));
+      assert.deepStrictEqual(_socket3.messages, []);
+    });
+
+    it('should send the first and the last patch of each lost peer only', function () {
+      const _app = createApp(1);
+      const _socket3 = addRemotePeer(_app, 3);
+      const _socket4 = addRemotePeer(_app, 4);
+      const _patches = [];
+      for (let seq = 1; seq <= 5; seq++) {
+        _patches.push(createPatch(10, seq, hlc.from(_now) + seq));
+        _patches.push(createPatch(3, seq, hlc.from(_now) + seq));
+        _patches.push(createPatch(4, seq, hlc.from(_now) + seq));
+      }
+      _patches.push(createPatch(11, 7, hlc.from(_now)));
+      receivePatches(_app, _patches);
+      _app.upsert('testA', { id : 1, tenantId : 1, name : 'mine' });
+      _socket3.messages = [];
+      _socket3.emit('message', { type : LOST_PEERS_REQUEST, peer : 3 });
+      const _sent = _socket3.messages.map(msg => [msg.type, msg.peer, msg.seq, msg.delta.name]).sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+      assert.deepStrictEqual(_sent, [
+        [PATCH, 10, 1, '10-1'],
+        [PATCH, 10, 5, '10-5'],
+        [PATCH, 11, 7, '11-7']
+      ], 'not the patches of the connected peers (3, 4) nor mine');
+      assert.deepStrictEqual(_socket4.messages.filter(msg => msg.type === PATCH && msg.peer !== 1), []);
+    });
+
+    it('should recover the patches of a dead peer on a new peer after the restart of all peers', async function () {
+      const _app1 = createApp(1);
+      const _app2 = createApp(2);
+      const _patches = [];
+      for (let seq = 1; seq <= 10; seq++) {
+        _patches.push(createPatch(10, seq, hlc.from(_now) + seq));
+      }
+      receivePatches(_app1, _patches);
+      receivePatches(_app2, _patches);
+      // All peers restart: lostPeers is rebuilt from the database
+      const _restartedApp1 = createApp(1, new Database(dbs[0].serialize()));
+      const _restartedApp2 = createApp(2, new Database(dbs[1].serialize()));
+      connectApps(_restartedApp1, _restartedApp2);
+      // A new peer starts with an empty database
+      const _app30 = createApp(30);
+      connectApps(_app30, _restartedApp1);
+      connectApps(_app30, _restartedApp2);
+      const _all = [_restartedApp1, _restartedApp2, _app30];
+      const _nbHeartbeats = await heartbeatsUntil(_all, () => readRows(dbs[4]).length === 10);
+      assert.ok(_nbHeartbeats < 50, `${_nbHeartbeats} heartbeats`);
+      assert.deepStrictEqual(readRows(dbs[4]), readRows(dbs[2]));
+      assert.strictEqual(_app30.status().lostPeers[10][_app30.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 10);
+      assert.strictEqual(_app30._computeDigest(), _restartedApp1._computeDigest());
+    });
+
+    it('should exchange the missing patches in both directions when each peer has patches that the other one does not have (two rounds)', async function () {
+      const _appA = createApp(1);
+      const _appB = createApp(2);
+      const _patchesOf10 = [];
+      const _patchesOf11 = [];
+      for (let seq = 1; seq <= 10; seq++) {
+        _patchesOf10.push(createPatch(10, seq, hlc.from(_now) + seq));
+      }
+      for (let seq = 1; seq <= 3; seq++) {
+        _patchesOf11.push(createPatch(11, seq, hlc.from(_now) + seq));
+      }
+      receivePatches(_appA, _patchesOf10);
+      receivePatches(_appB, _patchesOf11);
+      connectApps(_appA, _appB);
+      const _nbHeartbeats = await heartbeatsUntil([_appA, _appB], () => readRows(dbs[0]).length === 13 && readRows(dbs[1]).length === 13);
+      assert.ok(_nbHeartbeats < 50, `${_nbHeartbeats} heartbeats`);
+      assert.deepStrictEqual(readRows(dbs[0]), readRows(dbs[1]));
+      assert.strictEqual(_appA._computeDigest(), _appB._computeDigest());
+      assert.strictEqual(_appB.status().lostPeers[10][_appB.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 10);
+      assert.strictEqual(_appA.status().lostPeers[11][_appA.GUARANTEED_CONTIGUOUS_SEQUENCE_ID], 3);
+    });
+  });
+
   describe('_detectMissingSequenceIds', function () {
     let db, app, socket2;
     beforeEach (function () {
@@ -1313,10 +1700,11 @@ describe('main', function () {
       const _messagesSentToPeer2 = [];
       socket2.send = (msg) => _messagesSentToPeer2.push(msg);
       const _now = Date.now();
-      // patches of peer 9 (dead or never connected) with a missing patch seq 2
-      app._onPatchReceivedFromPeers({ type : 10 /* PATCH */, at : hlc.from(_now - 2), peer : 9, seq : 1, ver : 1, tab : 'testA', delta : { id : 1, tenantId : 9, name : '1a' } });
-      app._onPatchReceivedFromPeers({ type : 10 /* PATCH */, at : hlc.from(_now - 1), peer : 9, seq : 3, ver : 1, tab : 'testA', delta : { id : 3, tenantId : 9, name : '3a' } });
-      app._flushReceivedPatches();
+      // patches of peer 9 (dead or never connected) with a missing patch seq 2, stored in the database before the start (backup).
+      // A received patch would create the stats of this lost peer.
+      const _insertPatch = db.prepare('INSERT INTO testA_patches (_patchedAt, _sequenceId, _peerId, id, tenantId, name) VALUES (?, ?, 9, ?, 9, ?)');
+      _insertPatch.run([hlc.from(_now - 2), 1, 1, '1a']);
+      _insertPatch.run([hlc.from(_now - 1), 3, 3, '3a']);
       const _missingSequenceIds = app._getMissingPatches(0);
       assert.deepStrictEqual(_missingSequenceIds, [
         { peerId : 9, sequenceId : 1, patchedAt : hlc.from(_now - 2), nbMissingSequenceIds : 1 }
