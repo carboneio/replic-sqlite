@@ -260,9 +260,17 @@ app.event.on('backup:progress', function (backupType, backupPath, progressPercen
 
 // Apply migrations to the database.
 // Upgrades and downgrades are handled automatically.
+// It must be called once, at startup, before upsert.
+// A second call throws an error: to change the database version,
+// restart the application with the new list of migrations.
 //
 // If a received patch does not match the current database version,
-// it is stored in the pending_patches table and applied later. (TODO)
+// it is stored in the pending_patches table. When migrate() reaches the
+// version of the patch (upgrade or downgrade), the patch is moved to its
+// _patches table, migrated by the next steps like the other patches,
+// and applied, in the same transaction.
+// Patches of a version never reached by this node stay in pending_patches
+// until the end of the retention period. They are still sent to the other peers.
 app.migrate([
   { up: '', down: '' }, // DB version = 1
   { up: '', down: '' }, // DB version = 2
