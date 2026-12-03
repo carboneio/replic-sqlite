@@ -536,12 +536,12 @@ describe('main', function () {
       `);
       app = SQLiteOnSteroid(db, 1800);
       app.addRemotePeer(100, fakePeerSockets[100]);
-      // Insert pre-existing patches in pending_patches with higher sequenceId, after migration of sqlite  on steroid
+      // Insert pre-existing patches of another version in pending_patches with higher sequenceId, after migration of sqlite  on steroid
       const _preExistingPatch1 = `
         INSERT INTO pending_patches (_patchedAt, _peerId, _sequenceId, patchVersion, tableName, delta)
         VALUES 
-          (${hlc.from(existingPatchTimestamp + 200)}, 1800, 3, 1, 'testA', jsonb('{"id":15,"tenantId":25,"name":"pending1","deletedAt":105,"createdAt":205}')),
-          (${hlc.from(existingPatchTimestamp + 300)}, 1800, 4, 1, 'testA', jsonb('{"id":16,"tenantId":26,"name":"pending2","deletedAt":106,"createdAt":206}'))
+          (${hlc.from(existingPatchTimestamp + 200)}, 1800, 3, 2, 'testA', jsonb('{"id":15,"tenantId":25,"name":"pending1","deletedAt":105,"createdAt":205}')),
+          (${hlc.from(existingPatchTimestamp + 300)}, 1800, 4, 2, 'testA', jsonb('{"id":16,"tenantId":26,"name":"pending2","deletedAt":106,"createdAt":206}'))
       `;
       app.migrate([{ up : _preExistingPatch1, down : ''}]); // Empty table migration since schema already exists
       // Insert a new patch - should continue from sequenceId 4
@@ -588,12 +588,12 @@ describe('main', function () {
           (${hlc.from(existingPatchTimestamp - 600)}, 2, 1800, 11, 21, 'existing2', 101, 201)
       `);
       app = SQLiteOnSteroid(db, 1800, { maxPatchRetentionMs : 100 });
-      // Insert pre-existing patches in pending_patches with higher sequenceId, after migration of sqlite  on steroid
+      // Insert pre-existing patches of another version in pending_patches with higher sequenceId, after migration of sqlite  on steroid
       const _preExistingPatch1 = `
         INSERT INTO pending_patches (_patchedAt, _peerId, _sequenceId, patchVersion, tableName, delta)
         VALUES 
-          (${hlc.from(existingPatchTimestamp - 50)}, 1800, 3, 1, 'testA', jsonb('{"id":15,"tenantId":25,"name":"pending1","deletedAt":105,"createdAt":205}')),
-          (${hlc.from(existingPatchTimestamp - 300)}, 1800, 4, 1, 'testA', jsonb('{"id":16,"tenantId":26,"name":"pending2","deletedAt":106,"createdAt":206}'))
+          (${hlc.from(existingPatchTimestamp - 50)}, 1800, 3, 2, 'testA', jsonb('{"id":15,"tenantId":25,"name":"pending1","deletedAt":105,"createdAt":205}')),
+          (${hlc.from(existingPatchTimestamp - 300)}, 1800, 4, 2, 'testA', jsonb('{"id":16,"tenantId":26,"name":"pending2","deletedAt":106,"createdAt":206}'))
       `;
       app.migrate([{ up : _preExistingPatch1, down : ''}]);
       // Delete old patches
@@ -607,6 +607,96 @@ describe('main', function () {
       assert.strictEqual(_allPendingPatches.length, 1, 'Should now have 1 patch in pending_patches');
       assert.strictEqual(hlc.toUnixTimestamp(_allPendingPatches[0]._patchedAt), existingPatchTimestamp - 50);
       done();
+    });
+  });
+
+  describe('promotion of pending patches during migrate', function () {
+    const PATCH = 10;
+    const _m1 = { up : _testSchema, down : 'DROP TABLE testA; DROP TABLE testA_patches;' };
+    const _m2 = { up : 'ALTER TABLE testA ADD COLUMN extra TEXT; ALTER TABLE testA_patches ADD COLUMN extra TEXT;', down : 'ALTER TABLE testA DROP COLUMN extra; ALTER TABLE testA_patches DROP COLUMN extra;' };
+    const _m3 = { up : "UPDATE testA SET name = name || '-v3'; UPDATE testA_patches SET name = name || '-v3';", down : '' };
+    let db, apps;
+    beforeEach (function () {
+      db = connect();
+      apps = [];
+    });
+    afterEach (function () {
+      for (const _app of apps) {
+        _app.exit();
+      }
+      close(db);
+    });
+    function start (migrations, options) {
+      const _app = SQLiteOnSteroid(db, 1, options);
+      apps.push(_app);
+      _app.migrate(migrations);
+      return _app;
+    }
+    function receive (app, patches) {
+      for (const _patch of patches) {
+        app._onPatchReceivedFromPeers({ type : PATCH, ...  _patch });
+      }
+      app._flushReceivedPatches();
+    }
+    function readPending () {
+      return db.prepare('SELECT patchVersion, tableName, _peerId FROM pending_patches ORDER BY _peerId').all();
+    }
+
+    it('should promote the pending patches at each step of an upgrade, so that the next steps migrate them, and apply them', function () {
+      const _now = Date.now();
+      const _app1 = start([_m1]);
+      _app1.upsert('testA', { id : 3, tenantId : 1, name : 'local' });
+      receive(_app1, [
+        { at : hlc.from(_now - 1000), peer : 20, seq : 1, ver : 2, tab : 'testA', delta : { id : 1, tenantId : 1, name : 'a', extra : 'x' } },
+        { at : hlc.from(_now - 1000), peer : 21, seq : 1, ver : 3, tab : 'testA', delta : { id : 2, tenantId : 1, name : 'b', extra : 'y' } },
+        { at : hlc.from(_now - 1000), peer : 22, seq : 1, ver : 2, tab : 'testA', delta : { id : 3, tenantId : 1, name : 'older than local' } },
+        { at : hlc.from(_now - 1000), peer : 23, seq : 1, ver : 2, tab : 'unknown', delta : { id : 4 } },
+        { at : hlc.from(_now - 1000), peer : 24, seq : 1, ver : 4, tab : 'testA', delta : { id : 5, tenantId : 1, name : 'future' } }
+      ]);
+      _app1._generatePingStatMessage(true); // persistent ping, stored in pending_patches
+      assert.strictEqual(readPending().length, 6);
+      // Restart with a new version
+      start([_m1, _m2, _m3]);
+      assert.deepStrictEqual(db.prepare('SELECT id, name, extra FROM testA ORDER BY id').all(), [
+        { id : 1, name : 'a-v3', extra : 'x' }, // promoted in version 2, then migrated by the step 3
+        { id : 2, name : 'b', extra : 'y' }, // promoted in version 3
+        { id : 3, name : 'local-v3', extra : null } // the most recent value wins
+      ]);
+      assert.deepStrictEqual(readPending(), [
+        { patchVersion : 1, tableName : '_', _peerId : 1 }, // pings are never promoted
+        { patchVersion : 2, tableName : 'unknown', _peerId : 23 },
+        { patchVersion : 4, tableName : 'testA', _peerId : 24 }
+      ]);
+    });
+
+    it('should promote the pending patches during a downgrade', function () {
+      const _app1 = start([_m1, _m2]);
+      receive(_app1, [{ at : hlc.from(Date.now()), peer : 20, seq : 1, ver : 1, tab : 'testA', delta : { id : 1, tenantId : 1, name : 'from v1' } }]);
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM testA').get().nb, 0);
+      start([_m1]);
+      assert.deepStrictEqual(db.prepare('SELECT id, name FROM testA').all(), [{ id : 1, name : 'from v1' }]);
+      assert.deepStrictEqual(readPending(), []);
+    });
+
+    it('should use the write hook of prepareStatementHook to promote the patches', function () {
+      const prepareStatementHook = (tableName, column) => (column === 'binary' ? { write : 'unhex(?)', read : 'lower(hex(binary))' } : undefined);
+      const _app1 = start([_m1], { prepareStatementHook });
+      receive(_app1, [{ at : hlc.from(Date.now()), peer : 20, seq : 1, ver : 2, tab : 'testA', delta : { id : 1, tenantId : 1, binary : 'ab01' } }]);
+      start([_m1, { up : '', down : '' }], { prepareStatementHook });
+      assert.deepStrictEqual(db.prepare('SELECT binary FROM testA').get().binary, Buffer.from([0xab, 0x01]));
+    });
+
+    it('should keep the pending patches if the migration fails, and promote them when the migration is fixed', function () {
+      const _app1 = start([_m1]);
+      receive(_app1, [{ at : hlc.from(Date.now()), peer : 20, seq : 1, ver : 2, tab : 'testA', delta : { id : 1, tenantId : 1, name : 'a' } }]);
+      const _app2 = SQLiteOnSteroid(db, 1);
+      apps.push(_app2);
+      assert.throws(() => _app2.migrate([_m1, _m2, { up : 'INVALID SQL', down : '' }]));
+      assert.strictEqual(readPending().length, 1);
+      assert.strictEqual(db.prepare('SELECT count(*) AS nb FROM testA_patches').get().nb, 0);
+      _app2.migrate([_m1, _m2]);
+      assert.deepStrictEqual(readPending(), []);
+      assert.deepStrictEqual(db.prepare('SELECT id, name FROM testA').all(), [{ id : 1, name : 'a' }]);
     });
   });
 
